@@ -30,11 +30,10 @@ in
           scope.tag = "tag:fleet";
           exclude = [ "*-rex" ];
           nix.flake = "~/dotfiles";
-          probe = [
+          command = [
             {
-              name = "failed";
-              run = "systemctl --failed --no-legend | wc -l";
-              match.os = "linux";
+              name = "uptime";
+              run = "uptime";
             }
           ];
         }

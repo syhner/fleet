@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -82,6 +83,28 @@ func TestStatusOf(t *testing.T) {
 	for code, want := range map[int]Status{0: OK, 1: Warn, 2: Error, 255: Error} {
 		if got := StatusOf(code); got != want {
 			t.Errorf("StatusOf(%d) = %s, want %s", code, got, want)
+		}
+	}
+}
+
+func TestInteractive(t *testing.T) {
+	ts := Target{Method: "tailscale", Tailscale: "tailscale", Address: "homelab.example.ts.net", User: "me"}
+	ssh := Target{Method: "openssh", Address: "pve.example.ts.net"}
+	cases := []struct {
+		target  Target
+		command string
+		want    string
+	}{
+		{ts, "", "tailscale ssh me@homelab.example.ts.net"},
+		{ts, "uptime", "tailscale ssh me@homelab.example.ts.net -t uptime"},
+		{ssh, "", "ssh pve.example.ts.net"},
+		{ssh, "uptime", "ssh pve.example.ts.net -t uptime"},
+		{Target{Local: true}, "uptime", "sh -c uptime"},
+		{Target{Local: true}, "", ""},
+	}
+	for _, c := range cases {
+		if got := strings.Join(c.target.Interactive(c.command), " "); got != c.want {
+			t.Errorf("got %q, want %q", got, c.want)
 		}
 	}
 }

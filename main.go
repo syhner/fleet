@@ -1,5 +1,5 @@
-// fleet shows the machines on your tailnet: what Tailscale knows about
-// them, whether Rex runs on them, and, configured, what they're running.
+// fleet shows the machines on your tailnet with their Rex servers, and
+// opens Rex sessions and panes on them.
 package main
 
 import (
@@ -14,28 +14,35 @@ import (
 	"time"
 
 	"github.com/syhner/fleet/internal/config"
-	"github.com/syhner/fleet/internal/fleet"
 	"github.com/syhner/fleet/internal/render"
 )
 
 // version is set by the build.
 var version = "dev"
 
-const usage = `fleet shows the machines on your tailnet.
+const usage = `fleet shows the machines on your tailnet, and opens Rex on them.
 
 Usage:
-  fleet [status]      list every machine
-  fleet show HOST     everything known about one machine
-  fleet version       print the version
+  fleet [status]                   every machine, with its Rex server
+  fleet show HOST                  everything known about one machine
+  fleet sessions                   the Rex sessions on every machine
+  fleet open HOST                  a new Rex session on HOST, shown in your Rex app
+  fleet attach [HOST/]SESSION      show a Rex session, found by its label or ID
+  fleet run NAME [HOST...]         run a command from the config, a Rex pane per machine
+  fleet run [HOST...] -- COMMAND   run COMMAND, a Rex pane per machine
+  fleet rex sync                   add the tailnet's Rex servers to rex hosts
+  fleet version                    print the version
 
 Options:
   --config PATH       the config file (default %s)
-  --json              print JSON instead
+  --json              print JSON instead (status, show, sessions)
   --no-fetch          compare revisions without fetching the flake's ref
+  -C, --client APP    the Rex app to show a session in (open, attach, run)
+  --tag TAG, --os OS  only machines with this tag or OS (run; repeatable)
   --color WHEN        auto, always, or never (default auto)
 
-With no config file, fleet lists every peer with what Tailscale and Rex know.
-The config adds a scope, your own probes, and the Nix checks: see the README.
+HOST is a hostname glob. With no config file, fleet works with every peer.
+The config adds a scope, named commands, and the Nix checks: see the README.
 `
 
 func main() {
@@ -45,17 +52,49 @@ func main() {
 	}
 }
 
+// cli is what every command gets.
+type cli struct {
+	cfg     *config.Config
+	stdout  io.Writer
+	stderr  io.Writer
+	json    bool
+	noFetch bool
+	client  string
+	tags    []string
+	oses    []string
+	color   string
+	// args are the positional arguments after the command, and command
+	// what follows --.
+	args    []string
+	command []string
+}
+
 func run(args []string, stdout, stderr io.Writer) error {
+	c := &cli{stdout: stdout, stderr: stderr}
 	flags := flag.NewFlagSet("fleet", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", "", "")
-	asJSON := flags.Bool("json", false, "")
-	noFetch := flags.Bool("no-fetch", false, "")
-	color := flags.String("color", "auto", "")
+	flags.BoolVar(&c.json, "json", false, "")
+	flags.BoolVar(&c.noFetch, "no-fetch", false, "")
+	flags.StringVar(&c.client, "client", "", "")
+	flags.StringVar(&c.client, "C", "", "")
+	flags.Func("tag", "", func(v string) error { c.tags = append(c.tags, v); return nil })
+	flags.Func("os", "", func(v string) error { c.oses = append(c.oses, v); return nil })
+	flags.StringVar(&c.color, "color", "auto", "")
 	help := flags.Bool("help", false, "")
 	flags.BoolVar(help, "h", false, "")
 
-	// Flags may come before or after the command.
+	// What follows -- is a command to run, not fleet's.
+	for i, a := range args {
+		if a == "--" {
+			args, c.command = args[:i], args[i+1:]
+			if len(c.command) == 0 {
+				return errors.New("nothing after -- to run")
+			}
+			break
+		}
+	}
+	// Flags may come before or after the arguments.
 	var positional []string
 	for {
 		if err := flags.Parse(args); err != nil {
@@ -72,29 +111,34 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 
-	command := "status"
+	name := "status"
 	if len(positional) > 0 {
-		command, positional = positional[0], positional[1:]
+		name, positional = positional[0], positional[1:]
 	}
-	var only string
-	switch command {
-	case "status":
-		if len(positional) > 0 {
-			return errors.New("status takes no arguments; did you mean fleet show HOST?")
-		}
-	case "show":
-		if len(positional) != 1 {
-			return errors.New("show takes one machine's name")
-		}
-		only = positional[0]
+	c.args = positional
+	commands := map[string]func(context.Context) error{
+		"status":   c.status,
+		"show":     c.show,
+		"sessions": c.sessions,
+		"open":     c.open,
+		"attach":   c.attach,
+		"run":      c.runCommand,
+		"rex":      c.rex,
+	}
+	switch name {
 	case "version":
 		fmt.Fprintln(stdout, version)
 		return nil
 	case "help":
 		fmt.Fprintf(stdout, usage, config.DefaultPath())
 		return nil
-	default:
-		return fmt.Errorf("no command %q (see fleet --help)", command)
+	}
+	command, ok := commands[name]
+	if !ok {
+		return fmt.Errorf("no command %q (see fleet --help)", name)
+	}
+	if name != "run" && len(c.command) > 0 {
+		return fmt.Errorf("only fleet run takes a command after --")
 	}
 
 	path, explicit := *configPath, *configPath != ""
@@ -105,33 +149,33 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	c.cfg = cfg
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	report, err := fleet.Gather(ctx, cfg, fleet.Options{Only: only, NoFetch: *noFetch})
-	if err != nil {
-		return err
-	}
+	return command(ctx)
+}
 
-	if *asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if only != "" {
-			return enc.Encode(report.Machines[0])
-		}
-		return enc.Encode(report)
+// wantArgs checks the number of positional arguments.
+func (c *cli) wantArgs(min, max int, use string) error {
+	if len(c.args) < min || (max >= 0 && len(c.args) > max) {
+		return fmt.Errorf("usage: fleet %s", use)
 	}
-
-	printer := render.Printer{W: stdout, Color: useColor(*color, stdout), Now: time.Now()}
-	if only != "" {
-		printer.Show(report, report.Machines[0])
-	} else {
-		printer.Table(report)
-	}
-	notes := printer
-	notes.Color = useColor(*color, stderr)
-	notes.Notes(stderr, report)
 	return nil
+}
+
+func (c *cli) printJSON(v any) error {
+	enc := json.NewEncoder(c.stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func (c *cli) printer() render.Printer {
+	return render.Printer{W: c.stdout, Color: useColor(c.color, c.stdout), Now: time.Now()}
+}
+
+func (c *cli) notes() render.Printer {
+	return render.Printer{W: c.stderr, Color: useColor(c.color, c.stderr), Now: time.Now()}
 }
 
 func useColor(when string, w io.Writer) bool {

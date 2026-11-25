@@ -203,3 +203,27 @@ func ParseOutput(boundary string, commands []Command, output string) (results []
 func Quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
+
+// Interactive is the command line that logs in to the target with a
+// terminal, for a Rex pane: running command there, or a shell when it's
+// empty. command is one string, for the login shell at the other end.
+func (t Target) Interactive(command string) []string {
+	var argv []string
+	switch {
+	case t.Local:
+		if command == "" {
+			return nil // the pane's own shell
+		}
+		return []string{"sh", "-c", command}
+	case t.Method == "tailscale":
+		// tailscale ssh passes what follows the host on to ssh, which
+		// reads options there too.
+		argv = []string{t.Tailscale, "ssh", t.login()}
+	default:
+		argv = []string{"ssh", t.login()}
+	}
+	if command == "" {
+		return argv
+	}
+	return append(argv, "-t", command)
+}

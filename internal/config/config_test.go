@@ -26,7 +26,7 @@ flake = "~/dotfiles"
 fetch = false
 hosts = { laptop = "macbook" }
 
-[[probe]]
+[[command]]
 name = "failed"
 run = "systemctl --failed"
 match = { os = ["linux"], host = "home*" }
@@ -43,8 +43,8 @@ match = { os = ["linux"], host = "home*" }
 	if strings.HasPrefix(c.Nix.Flake, "~") {
 		t.Errorf("flake %q still starts with ~", c.Nix.Flake)
 	}
-	if len(c.Probes) != 1 || c.Probes[0].Match.OS[0] != "linux" || c.Probes[0].Match.Host[0] != "home*" {
-		t.Errorf("probes: %+v", c.Probes)
+	if len(c.Commands) != 1 || c.Commands[0].Match.OS[0] != "linux" || c.Commands[0].Match.Host[0] != "home*" {
+		t.Errorf("commands: %+v", c.Commands)
 	}
 	if !c.Excluded("MacBook-Rex") || c.Excluded("macbook") {
 		t.Error("exclude doesn't match as it should")
@@ -66,13 +66,12 @@ func TestDefaults(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	for name, text := range map[string]string{
-		"bad method":     `ssh = { method = "telnet" }`,
-		"unknown key":    `colour = "red"`,
-		"no flake":       "[nix]\nref = \"main\"",
-		"duplicate":      "[[probe]]\nname = \"a\"\nrun = \"x\"\n[[probe]]\nname = \"a\"\nrun = \"y\"",
-		"built-in name":  "[nix]\nflake = \"/f\"\n[[probe]]\nname = \"revision\"\nrun = \"x\"",
-		"probe, no run":  "[[probe]]\nname = \"a\"",
-		"tag not string": `scope = { tag = 3 }`,
+		"bad method":      `ssh = { method = "telnet" }`,
+		"unknown key":     `colour = "red"`,
+		"no flake":        "[nix]\nref = \"main\"",
+		"duplicate":       "[[command]]\nname = \"a\"\nrun = \"x\"\n[[command]]\nname = \"a\"\nrun = \"y\"",
+		"command, no run": "[[command]]\nname = \"a\"",
+		"tag not string":  `scope = { tag = 3 }`,
 	} {
 		if _, err := Parse(text); err == nil {
 			t.Errorf("%s: parsed without an error", name)

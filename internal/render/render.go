@@ -11,7 +11,7 @@ import (
 	"github.com/syhner/fleet/internal/fleet"
 	"github.com/syhner/fleet/internal/nixcheck"
 	"github.com/syhner/fleet/internal/remote"
-	"github.com/syhner/fleet/internal/rexcheck"
+	"github.com/syhner/fleet/internal/rexcli"
 )
 
 // Style is how a cell is coloured.
@@ -58,17 +58,13 @@ func (p Printer) Table(r *fleet.Report) {
 	if r.Nix {
 		header = append(header, "REVISION", "BEHIND", "REBOOT")
 	}
-	custom := customColumns(r)
-	for _, name := range custom {
-		header = append(header, strings.ToUpper(name))
-	}
 	if r.Rex {
 		header = append(header, "REX")
 	}
 
 	var managed, others [][]cell
 	for _, m := range r.Machines {
-		row := p.row(r, m, custom)
+		row := p.row(r, m)
 		if m.Managed {
 			managed = append(managed, row)
 		} else {
@@ -114,7 +110,7 @@ func (p Printer) line(row []cell, widths []int) {
 	fmt.Fprintln(p.W, strings.TrimRight(b.String(), " "))
 }
 
-func (p Printer) row(r *fleet.Report, m *fleet.Machine, custom []string) []cell {
+func (p Printer) row(r *fleet.Report, m *fleet.Machine) []cell {
 	row := []cell{{text: m.Name}}
 	if m.Peer == nil {
 		row = append(row, cell{"–", Dim}, cell{"not on tailnet", Warn})
@@ -123,9 +119,6 @@ func (p Printer) row(r *fleet.Report, m *fleet.Machine, custom []string) []cell 
 	}
 	if r.Nix {
 		row = append(row, nixCells(m)...)
-	}
-	for _, name := range custom {
-		row = append(row, probeCell(m, name))
 	}
 	if r.Rex {
 		row = append(row, rexCell(m.Rex))
@@ -147,10 +140,10 @@ func nixCells(m *fleet.Machine) []cell {
 	if m.Nix != nil {
 		return []cell{revisionCell(m.Nix), behindCell(m.Nix), rebootCell(m.Nix.Reboot)}
 	}
-	if r, ok := m.Probe(nixcheck.Revision.Name); ok {
+	if r, ok := m.Check(nixcheck.Revision.Name); ok {
 		// It ran but didn't give a revision.
 		reboot := cell{}
-		if rb, ok := m.Probe(nixcheck.Reboot.Name); ok && rb.Status != remote.Unknown {
+		if rb, ok := m.Check(nixcheck.Reboot.Name); ok && rb.Status != remote.Unknown {
 			reboot = rebootCell(rb.Value)
 		}
 		if r.Status == remote.Unknown {
@@ -200,32 +193,12 @@ func rebootCell(value string) cell {
 	return cell{"–", Dim}
 }
 
-func probeCell(m *fleet.Machine, name string) cell {
-	r, ok := m.Probe(name)
-	if !ok {
-		return cell{}
-	}
-	value, _, _ := strings.Cut(r.Value, "\n")
-	if utf8.RuneCountInString(value) > 30 {
-		value = string([]rune(value)[:29]) + "…"
-	}
-	switch r.Status {
-	case remote.Unknown:
-		return cell{"?", Dim}
-	case remote.Warn:
-		return cell{orDash(value), Warn}
-	case remote.Error:
-		return cell{orDash(value), Bad}
-	}
-	return cell{text: orDash(value)}
-}
-
-func rexCell(info *rexcheck.Info) cell {
+func rexCell(info *rexcli.Info) cell {
 	if info == nil {
 		return cell{}
 	}
 	switch info.State {
-	case rexcheck.Yes:
+	case rexcli.Yes:
 		switch n := len(info.Sessions); n {
 		case 0:
 			return cell{text: "yes"}
@@ -234,31 +207,19 @@ func rexCell(info *rexcheck.Info) cell {
 		default:
 			return cell{text: fmt.Sprintf("yes, %d sessions", n)}
 		}
-	case rexcheck.Refused:
+	case rexcli.Refused:
 		return cell{"refused", Dim}
 	}
 	return cell{"–", Dim}
 }
 
-// customColumns are the probes that aren't built in.
-func customColumns(r *fleet.Report) []string {
-	var out []string
-	for _, name := range r.Columns {
-		if r.Nix && (name == nixcheck.Revision.Name || name == nixcheck.Reboot.Name) {
-			continue
-		}
-		out = append(out, name)
-	}
-	return out
-}
-
-// Notes prints why probes couldn't run, once per machine, and the report's
+// Notes prints why the Nix checks couldn't run, once per machine, and the report's
 // warnings.
 func (p Printer) Notes(w io.Writer, r *fleet.Report) {
 	for _, m := range r.Machines {
-		for _, res := range m.Probes {
+		for _, res := range m.Checks {
 			if res.Status == remote.Unknown && res.Err != "" && res.Err != "offline" {
-				fmt.Fprintf(w, "%s: couldn't run its probes: %s\n", m.Name, res.Err)
+				fmt.Fprintf(w, "%s: couldn't run the Nix checks: %s\n", m.Name, res.Err)
 				break
 			}
 		}
@@ -312,8 +273,8 @@ func (p Printer) Show(r *fleet.Report, m *fleet.Machine) {
 	}
 	if m.Rex != nil {
 		rex := string(m.Rex.State)
-		if m.Rex.Endpoint != "" {
-			rex += " at " + m.Rex.Endpoint
+		if m.Rex.Server != "" {
+			rex += " at " + string(m.Rex.Server)
 		}
 		add("rex", rex)
 		for _, s := range m.Rex.Sessions {
@@ -323,7 +284,7 @@ func (p Printer) Show(r *fleet.Report, m *fleet.Machine) {
 			}
 			add("  session", label+"  "+s.ID)
 		}
-		if m.Rex.State != rexcheck.Yes {
+		if m.Rex.State != rexcli.Yes {
 			add("  detail", m.Rex.Detail)
 		}
 	}
@@ -336,10 +297,10 @@ func (p Printer) Show(r *fleet.Report, m *fleet.Machine) {
 		fmt.Fprintf(p.W, "%-*s  %s\n", width, row[0], row[1])
 	}
 
-	if len(m.Probes) > 0 {
+	if len(m.Checks) > 0 {
 		fmt.Fprintln(p.W)
-		fmt.Fprintln(p.W, "probes")
-		for _, res := range m.Probes {
+		fmt.Fprintln(p.W, "checks")
+		for _, res := range m.Checks {
 			status := cell{text: string(res.Status)}
 			switch res.Status {
 			case remote.Warn:
@@ -423,4 +384,28 @@ func nonEmptyLines(s string) []string {
 		}
 	}
 	return out
+}
+
+// List prints rows of plain text under a header, in aligned columns.
+func (p Printer) List(header []string, rows [][]string) {
+	widths := make([]int, len(header))
+	for i, h := range header {
+		widths[i] = len(h)
+	}
+	for _, row := range rows {
+		for i, text := range row {
+			widths[i] = max(widths[i], utf8.RuneCountInString(text))
+		}
+	}
+	toCells := func(texts []string) []cell {
+		cells := make([]cell, len(texts))
+		for i, t := range texts {
+			cells[i] = cell{text: t}
+		}
+		return cells
+	}
+	p.line(toCells(header), widths)
+	for _, row := range rows {
+		p.line(toCells(row), widths)
+	}
 }

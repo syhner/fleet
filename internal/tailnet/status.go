@@ -67,7 +67,7 @@ type rawPeer struct {
 
 // Read runs the tailscale command and parses what it prints.
 func Read(ctx context.Context, command string) (*Status, error) {
-	command = findCommand(command)
+	command = FindCommand(command)
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, command, "status", "--json")
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -80,9 +80,9 @@ func Read(ctx context.Context, command string) (*Status, error) {
 	return Parse(stdout.Bytes())
 }
 
-// findCommand falls back to the CLI inside the macOS app when tailscale
+// FindCommand falls back to the CLI inside the macOS app when tailscale
 // isn't on the PATH.
-func findCommand(command string) string {
+func FindCommand(command string) string {
 	if command != "tailscale" {
 		return command
 	}

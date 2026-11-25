@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"strings"
@@ -18,8 +19,8 @@ import (
 
 // Config is the whole configuration file.
 type Config struct {
-	// Scope picks the machines you manage: they're listed first, and only
-	// they get probes. Empty, it's every peer.
+	// Scope picks the machines you manage: they're listed first, get the
+	// Nix checks, and are what fleet run runs on. Empty, it's every peer.
 	Scope Match `toml:"scope"`
 
 	// Exclude hides peers whose hostname matches one of these globs, such as
@@ -29,20 +30,21 @@ type Config struct {
 	// Tailscale is the tailscale command to run.
 	Tailscale string `toml:"tailscale"`
 
-	SSH    SSH     `toml:"ssh"`
-	Rex    Rex     `toml:"rex"`
-	Nix    *Nix    `toml:"nix"`
-	Probes []Probe `toml:"probe"`
+	SSH      SSH       `toml:"ssh"`
+	Rex      Rex       `toml:"rex"`
+	Nix      *Nix      `toml:"nix"`
+	Commands []Command `toml:"command"`
 }
 
-// SSH says how fleet logs in to a machine to run its probes.
+// SSH says how fleet logs in to a machine: for the Nix checks, fleet run,
+// and fleet open on a machine without Rex.
 type SSH struct {
 	// Method is auto (Tailscale SSH where the peer serves it, OpenSSH
 	// otherwise), tailscale, or openssh.
 	Method string `toml:"method"`
 	// User to log in as. Empty, it's the current user.
 	User string `toml:"user"`
-	// Timeout for each machine's whole run of probes.
+	// Timeout for each machine's Nix checks.
 	Timeout Duration `toml:"timeout"`
 }
 
@@ -70,10 +72,9 @@ type Nix struct {
 	Hosts map[string]string `toml:"hosts"`
 }
 
-// Probe is a shell command run on each matching machine. Its trimmed
-// output is the value, and its exit code the status: 0 ok, 1 warn, 2 or
-// more error.
-type Probe struct {
+// Command is a shell command, named for fleet run, which runs it on each
+// matching machine in a Rex pane of its own.
+type Command struct {
 	Name  string `toml:"name"`
 	Run   string `toml:"run"`
 	Match Match  `toml:"match"`
@@ -243,15 +244,15 @@ func (c *Config) finish() error {
 			c.Nix.Fetch = &yes
 		}
 	}
-	seen := map[string]bool{"revision": c.Nix != nil, "reboot": c.Nix != nil}
-	for i, p := range c.Probes {
-		if p.Name == "" || p.Run == "" {
-			return fmt.Errorf("probe %d needs a name and a run command", i+1)
+	seen := map[string]bool{}
+	for i, cmd := range c.Commands {
+		if cmd.Name == "" || cmd.Run == "" {
+			return fmt.Errorf("command %d needs a name and a run command", i+1)
 		}
-		if seen[p.Name] {
-			return fmt.Errorf("probe name %q is used twice, or by a built-in check", p.Name)
+		if seen[cmd.Name] {
+			return fmt.Errorf("command name %q is used twice", cmd.Name)
 		}
-		seen[p.Name] = true
+		seen[cmd.Name] = true
 	}
 	return nil
 }
@@ -262,4 +263,25 @@ func expandHome(p string) string {
 		return filepath.Join(home, strings.TrimPrefix(p, "~"))
 	}
 	return p
+}
+
+// Command returns the named command.
+func (c *Config) Command(name string) (Command, bool) {
+	for _, cmd := range c.Commands {
+		if cmd.Name == name {
+			return cmd, true
+		}
+	}
+	return Command{}, false
+}
+
+// Login is the user fleet logs in to other machines as.
+func (s SSH) Login() string {
+	if s.User != "" {
+		return s.User
+	}
+	if u, err := user.Current(); err == nil {
+		return u.Username
+	}
+	return ""
 }
